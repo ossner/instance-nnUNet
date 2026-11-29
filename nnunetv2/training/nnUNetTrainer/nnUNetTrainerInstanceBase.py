@@ -19,13 +19,16 @@ class nnUNetTrainerInstanceBase(nnUNetTrainer):
       - deep supervision weights (lowest resolution output weight 0, or 1e-6 for DDP without compile)
       - online validation metrics (hard argmax pseudo Dice via nnUNetTrainer._compute_online_eval_metrics)
 
-    Expects targets with 3 channels: [binary, instance map, Voronoi map] (see DefaultPreprocessor.modify_seg_fn).
+    Expects targets with channels [binary, instance map, Voronoi map, sqrt(instance volume)] (see DefaultPreprocessor.modify_seg_fn).
     """
     local_mode: str = None  # 'voronoi' or 'blob'
     local_loss_weight: float = 1.0
+    # further LocalInstanceDiceCELoss options (overlap, ce_mode, tversky_A/B, instance_weight_power)
+    local_loss_kwargs: dict = {}
 
     INSTANCE_CHANNEL = 1
     VORONOI_CHANNEL = 2
+    SIZE_CHANNEL = 3
 
     def _build_loss(self):
         assert not self.label_manager.has_regions and self.label_manager.num_segmentation_heads == 2, \
@@ -41,9 +44,11 @@ class nnUNetTrainerInstanceBase(nnUNetTrainer):
             global_loss.dc = torch.compile(global_loss.dc)
 
         local_loss = LocalInstanceDiceCELoss(self.local_mode, smooth=1e-5,
-                                             ignore_label=self.label_manager.ignore_label)
+                                             ignore_label=self.label_manager.ignore_label,
+                                             **self.local_loss_kwargs)
         id_channel = self.VORONOI_CHANNEL if self.local_mode == 'voronoi' else self.INSTANCE_CHANNEL
-        loss = GlobalAndLocalDiceCELoss(global_loss, local_loss, id_channel, self.local_loss_weight)
+        loss = GlobalAndLocalDiceCELoss(global_loss, local_loss, id_channel, self.local_loss_weight,
+                                        size_channel=self.SIZE_CHANNEL)
 
         # identical to nnUNetTrainer._build_loss
         if self.enable_deep_supervision:

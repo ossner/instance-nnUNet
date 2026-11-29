@@ -439,8 +439,10 @@ class DefaultPreprocessor(object):
     def modify_seg_fn(self, seg: np.ndarray, plans_manager: PlansManager, dataset_json: dict,
                       configuration_manager: ConfigurationManager, target_spacing=None) -> np.ndarray:
         """
-        Appends an instance map and a Voronoi map to the segmentation: output channels are
-        [original seg channels..., instance map, Voronoi map].
+        Appends an instance map, a Voronoi map and an instance size map to the segmentation: output channels are
+        [original seg channels..., instance map, Voronoi map, size map]. The size map holds round(sqrt(V_i)) (V_i =
+        instance volume in voxels of the preprocessed case, per slice for 2d) on the voxels of instance i and 0
+        elsewhere; it is used for size-dependent instance weighting without patch truncation effects.
 
         - Foreground = seg[0] > 0, excluding the ignore label (and the -1 'outside nonzero mask' label).
         - Voronoi distances are computed in physical units (target spacing after resampling).
@@ -456,21 +458,30 @@ class DefaultPreprocessor(object):
         spacing = None if target_spacing is None else [float(s) for s in target_spacing]
         is_2d = len(configuration_manager.patch_size) == 2 and foreground.ndim == 3
 
+        def size_map_of(inst: np.ndarray) -> np.ndarray:
+            sqrt_vol = np.maximum(np.round(np.sqrt(np.bincount(inst.ravel()))), 1).astype(np.int64)
+            sqrt_vol[0] = 0  # background
+            return sqrt_vol[inst]
+
         if is_2d:
             instance_map = np.zeros(foreground.shape, dtype=np.int32)
             voronoi_map = np.zeros(foreground.shape, dtype=np.int32)
+            size_map = np.zeros(foreground.shape, dtype=np.int64)
             for z in range(foreground.shape[0]):
                 instance_map[z], voronoi_map[z] = self._instances_and_voronoi(
                     foreground[z], None if spacing is None else spacing[1:])
+                size_map[z] = size_map_of(instance_map[z])
         else:
             instance_map, voronoi_map = self._instances_and_voronoi(foreground, spacing)
+            size_map = size_map_of(instance_map)
 
         # targets are stored and loaded as int16
-        assert instance_map.max() <= np.iinfo(np.int16).max, \
-            f'too many instances ({instance_map.max()}) to be stored as int16'
+        int16_max = np.iinfo(np.int16).max
+        assert instance_map.max() <= int16_max, f'too many instances ({instance_map.max()}) to be stored as int16'
+        assert size_map.max() <= int16_max, f'instance too large ({size_map.max()}**2 voxels) to be stored as int16'
 
-        return np.concatenate([seg, instance_map[None].astype(seg.dtype), voronoi_map[None].astype(seg.dtype)],
-                              axis=0)
+        return np.concatenate([seg, instance_map[None].astype(seg.dtype), voronoi_map[None].astype(seg.dtype),
+                               size_map[None].astype(seg.dtype)], axis=0)
 
 
 def example_test_case_preprocessing():
