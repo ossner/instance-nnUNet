@@ -1087,6 +1087,14 @@ class nnUNetTrainer(object):
             output = output[0]
             target = target[0]
 
+        return self._compute_online_eval_metrics(output, target, l)
+
+    def _compute_online_eval_metrics(self, output: torch.Tensor, target: torch.Tensor, l: torch.Tensor) -> dict:
+        """
+        Online evaluation (pseudo Dice, green line) on the highest-resolution output. Factored out of
+        validation_step (unchanged behavior) so that trainers with auxiliary target channels can reuse the exact
+        same metric computation. target must be the plain segmentation target (b, 1, ...) here.
+        """
         # the following is needed for online evaluation. Fake dice (green line)
         axes = [0] + list(range(2, output.ndim))
 
