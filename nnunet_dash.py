@@ -1,4 +1,8 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.8"
+# dependencies = []
+# ///
 """
 nnU-Net training dashboard: a lean, dependency-free (stdlib curses) TUI.
 
@@ -9,7 +13,7 @@ Read-only. Everything is derived from what is already on disk / in the OS:
   * nvidia-smi        GPU load, and which physical GPU each job is really on
   * train_runs/       train_all.sh scheduler state (queue, status.log, failed, per-try logs)
 
-Usage:  python3 nnunet_dash.py [--results DIR] [--runs DIR] [--interval SEC] [--once]
+Usage:  uv run nnunet_dash.py [--results DIR] [--runs DIR] [--interval SEC] [--once]
 Keys:   1-4 / Tab  views        ↑↓ jk PgUp/PgDn g/G  move       Enter  details / drill down
         a  active/all jobs      /  filter (Esc clears)          o  training log   e  scheduler log (errors)
         n/p  next/prev job in details                           r  refresh        q  back / quit
@@ -1705,6 +1709,14 @@ def main():
         print_once(cfg, color=sys.stdout.isatty() and not a.no_color)
         return
     os.environ.setdefault('ESCDELAY', '25')
+    # uv-managed (python-build-standalone) Pythons ship an ncurses that does not search the
+    # distro's terminfo dirs -> "setupterm: could not find terminfo database". Point it there.
+    if 'TERMINFO' not in os.environ:
+        dirs = [d for d in os.environ.get('TERMINFO_DIRS', '').split(':') if d]
+        dirs += [d for d in ('/etc/terminfo', '/lib/terminfo', '/usr/share/terminfo', '/usr/lib/terminfo')
+                 if os.path.isdir(d) and d not in dirs]
+        if dirs:
+            os.environ['TERMINFO_DIRS'] = ':'.join(dirs)
     curses.wrapper(lambda scr: App(scr, cfg).run())
 
 
