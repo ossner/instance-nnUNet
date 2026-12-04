@@ -109,7 +109,8 @@ class DefaultPreprocessor(object):
             # print(all_labels, regions)
             properties['class_locations'] = self._sample_foreground_locations(seg, collect_for_this,
                                                                                    verbose=self.verbose)
-            seg = self.modify_seg_fn(seg, plans_manager, dataset_json, configuration_manager)
+            seg = self.modify_seg_fn(seg, plans_manager, dataset_json, configuration_manager,
+                                     target_spacing=target_spacing)
         if np.max(seg) > 127:
             seg = seg.astype(np.int16)
         else:
@@ -410,69 +411,78 @@ class DefaultPreprocessor(object):
                     sleep(0.1)
 
 
-    def modify_seg_fn(self, seg: np.ndarray, plans_manager: "PlansManager", dataset_json: dict,
-                    configuration_manager: "ConfigurationManager") -> np.ndarray:
-        
-        import numpy as np
+    @staticmethod
+    def _instances_and_voronoi(foreground: np.ndarray, spacing=None) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Connected components (full connectivity) of a binary N-D mask and the Voronoi tessellation assigning every
+        voxel to its nearest instance (distances in physical units if spacing is given).
+        Returns (instance_map, voronoi_map) with IDs 1..N (instance_map: 0 = background; voronoi_map: all voxels
+        assigned, or all 0 if there is no instance).
+        """
         from scipy.ndimage import label, distance_transform_edt
-        # seg shape is typically (C, Y, X) for 2D or (C, Z, Y, X) for 3D.
-        # We extract the first channel (assumed to be the main binary mask)
-        binary_nd = seg[0].copy() 
-        
-        # Set ignore regions to 0 (background) for calculations
-        binary_nd[binary_nd == -1] = 0 
-        
-        # 1. Connected Component Analysis (N-D)
-        # Dynamically create an 8-connected (2D) or 26-connected (3D) structure
-        ndim = binary_nd.ndim
-        structure = np.ones((3,) * ndim, dtype=bool)
-        
-        instance_map_nd, num_instances = label(binary_nd, structure=structure)
-
-        if num_instances > 0:
-            # 2. Voronoi Tessellation (N-D)
-            background_mask = (instance_map_nd == 0)
-            # distance_transform_edt natively returns N-D indices
-            _, nearest_coords = distance_transform_edt(background_mask, return_indices=True)
-            # tuple(nearest_coords) cleanly unpacks the N-dimensional coordinate arrays
-            voronoi_map_nd = instance_map_nd[tuple(nearest_coords)]
+        structure = np.ones((3,) * foreground.ndim, dtype=bool)
+        instance_map, n = label(foreground, structure=structure)
+        if n > 0:
+            _, nearest = distance_transform_edt(instance_map == 0, sampling=spacing, return_indices=True)
+            voronoi_map = instance_map[tuple(nearest)]
         else:
-            voronoi_map_nd = np.zeros_like(instance_map_nd)
+            voronoi_map = np.zeros_like(instance_map)
 
-        # --- Sanity Checks ---
-        instance_unique = np.unique(instance_map_nd)
-        voronoi_unique = np.unique(voronoi_map_nd)
-        N = int(instance_map_nd.max())
-
-        # Instance Map Verification
-        assert len(instance_unique) == N + 1, \
-            f"Instance map non-contiguous: expected {N+1} labels, got {len(instance_unique)}"
-        assert instance_unique.min() == 0, f"Instance map min is {instance_unique.min()}, expected 0"
-        assert instance_unique.max() == N, f"Instance map max is {instance_unique.max()}, expected {N}"
-        assert np.array_equal(instance_unique, np.arange(N + 1)), \
-            f"Instance map missing labels in range 0..{N}: {instance_unique}"
-
-        # Voronoi Map Verification
-        if N > 0:
-            assert len(voronoi_unique) == N, \
-                f"Voronoi map mismatch: expected {N} region IDs, got {len(voronoi_unique)}"
-            assert voronoi_unique.min() == 1, f"Voronoi min is {voronoi_unique.min()}, expected 1"
-            assert voronoi_unique.max() == N, f"Voronoi max is {voronoi_unique.max()}, expected {N}"
-            assert np.array_equal(voronoi_unique, np.arange(1, N + 1)), \
-                f"Voronoi map missing instance IDs in range 1..{N}: {voronoi_unique}"
+        # sanity checks
+        assert np.array_equal(np.unique(instance_map), np.arange(n + 1)), 'instance map is not contiguous'
+        if n > 0:
+            assert np.array_equal(np.unique(voronoi_map), np.arange(1, n + 1)), 'Voronoi map does not cover 1..N'
         else:
-            assert len(voronoi_unique) == 1 and voronoi_unique[0] == 0, \
-                f"Voronoi map should be all zeros when N=0, got {voronoi_unique}"
+            assert not np.any(voronoi_map), 'Voronoi map must be all zeros without instances'
+        return instance_map, voronoi_map
 
-        # 3. Reshape back matching input channel dimensions by adding a single channel axis
-        instance_map = instance_map_nd[None, ...].astype(seg.dtype)
-        voronoi_map = voronoi_map_nd[None, ...].astype(seg.dtype)
+    def modify_seg_fn(self, seg: np.ndarray, plans_manager: PlansManager, dataset_json: dict,
+                      configuration_manager: ConfigurationManager, target_spacing=None) -> np.ndarray:
+        """
+        Appends an instance map, a Voronoi map and an instance size map to the segmentation: output channels are
+        [original seg channels..., instance map, Voronoi map, size map]. The size map holds round(sqrt(V_i)) (V_i =
+        instance volume in voxels of the preprocessed case, per slice for 2d) on the voxels of instance i and 0
+        elsewhere; it is used for size-dependent instance weighting without patch truncation effects.
 
-        # 4. Concatenate along channel axis (axis 0)
-        # Output shape will be (Original_C + 2, Z, Y, X) or (Original_C + 2, Y, X)
-        new_seg = np.concatenate([seg, instance_map, voronoi_map], axis=0)
-        
-        return new_seg
+        - Foreground = seg[0] > 0, excluding the ignore label (and the -1 'outside nonzero mask' label).
+        - Voronoi distances are computed in physical units (target spacing after resampling).
+        - For 2d configurations instances and Voronoi cells are computed per slice (along axis 0, the axis nnU-Net
+          slices for 2d training), so that they match what the 2D network actually sees. For 3d configurations they
+          are computed on the full volume.
+        """
+        label_manager = plans_manager.get_label_manager(dataset_json)
+        foreground = seg[0] > 0
+        if label_manager.has_ignore_label:
+            foreground &= seg[0] != label_manager.ignore_label
+
+        spacing = None if target_spacing is None else [float(s) for s in target_spacing]
+        is_2d = len(configuration_manager.patch_size) == 2 and foreground.ndim == 3
+
+        def size_map_of(inst: np.ndarray) -> np.ndarray:
+            sqrt_vol = np.maximum(np.round(np.sqrt(np.bincount(inst.ravel()))), 1).astype(np.int64)
+            sqrt_vol[0] = 0  # background
+            return sqrt_vol[inst]
+
+        if is_2d:
+            instance_map = np.zeros(foreground.shape, dtype=np.int32)
+            voronoi_map = np.zeros(foreground.shape, dtype=np.int32)
+            size_map = np.zeros(foreground.shape, dtype=np.int64)
+            for z in range(foreground.shape[0]):
+                instance_map[z], voronoi_map[z] = self._instances_and_voronoi(
+                    foreground[z], None if spacing is None else spacing[1:])
+                size_map[z] = size_map_of(instance_map[z])
+        else:
+            instance_map, voronoi_map = self._instances_and_voronoi(foreground, spacing)
+            size_map = size_map_of(instance_map)
+
+        # targets are stored and loaded as int16
+        int16_max = np.iinfo(np.int16).max
+        assert instance_map.max() <= int16_max, f'too many instances ({instance_map.max()}) to be stored as int16'
+        assert size_map.max() <= int16_max, f'instance too large ({size_map.max()}**2 voxels) to be stored as int16'
+
+        return np.concatenate([seg, instance_map[None].astype(seg.dtype), voronoi_map[None].astype(seg.dtype),
+                               size_map[None].astype(seg.dtype)], axis=0)
+
 
 def example_test_case_preprocessing():
     # (paths to files may need adaptations)
